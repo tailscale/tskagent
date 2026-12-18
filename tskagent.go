@@ -64,6 +64,12 @@ func NewServer(config Config) *Server {
 
 // Server implements the SSH key agent server protocol.  The caller must call
 // [agent.ServeAgent] to expose the server to clients.
+//
+// Server implements [agent.ExtendedAgent] to route client signature requests
+// through SignWithFlags if the client needs it (e.g. for RSA keys using SHA-256
+// or SHA-512 algorithms)
+var _ agent.ExtendedAgent = (*Server)(nil)
+
 type Server struct {
 	prefix      string // includes trailing "/"
 	setecClient setec.Client
@@ -124,13 +130,45 @@ func (s *Server) List() ([]*agent.Key, error) {
 
 // Sign implements part of the [agent.Agent] interface.
 func (s *Server) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	return s.SignWithFlags(key, data, 0)
+}
+
+// SignWithFlags implements part of the [agent.ExtendedAgent] interface.
+//
+// Honoring signature flags is required for 'modern' RSA keys to be usable by
+// clients and their peers. Agents ignoring signature flags on RSA keys may
+// cause failures between clients and peers with "agent key RSA ... returned
+// incorrect signature type" followed by "no mutual signature supported".
+func (s *Server) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
 	s.μ.Lock()
 	defer s.μ.Unlock()
 	sk, ok := s.keys[publicKeyID(key)]
 	if !ok {
 		return nil, errors.New("key not found")
 	}
-	return sk.Signer.Sign(rand.Reader, data)
+	if flags == 0 {
+		return sk.Signer.Sign(rand.Reader, data)
+	}
+	algoSigner, ok := sk.Signer.(ssh.AlgorithmSigner)
+	if !ok {
+		return nil, fmt.Errorf("agent: signer for %q does not support non-default signature algorithms: %T", sk.Name, sk.Signer)
+	}
+	var algorithm string
+	switch flags {
+	case agent.SignatureFlagRsaSha256:
+		algorithm = ssh.KeyAlgoRSASHA256
+	case agent.SignatureFlagRsaSha512:
+		algorithm = ssh.KeyAlgoRSASHA512
+	default:
+		return nil, fmt.Errorf("agent: unsupported signature flags: %d", flags)
+	}
+	return algoSigner.SignWithAlgorithm(rand.Reader, data, algorithm)
+}
+
+// Extension implements part of the [agent.ExtendedAgent] interface.
+// No agent extensions are supported.
+func (s *Server) Extension(extensionType string, contents []byte) ([]byte, error) {
+	return nil, agent.ErrExtensionUnsupported
 }
 
 // Add implements part of the [agent.Agent] interface.

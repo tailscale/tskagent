@@ -6,6 +6,7 @@ package tskagent_test
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"net"
 	"net/http/httptest"
 	"testing"
@@ -171,5 +172,91 @@ func TestAgent(t *testing.T) {
 			t.Error("Remove again: unexpectedly succeeded")
 		}
 		mustUpdate(t)
+	})
+}
+
+//go:embed testdata/rsa_test.key
+var rsaTestPrivKey string
+
+//go:embed testdata/rsa_test.key.pub
+var rsaTestPubKey []byte
+
+func TestSignWithFlags(t *testing.T) {
+	const testSecret = "test/ssh-agent/rsa-key"
+
+	// Set up a fake setec server containing an RSA test private key.
+	db := setectest.NewDB(t, nil)
+	db.MustPut(db.Superuser, testSecret, rsaTestPrivKey)
+	ss := setectest.NewServer(t, db, nil)
+	hs := httptest.NewServer(ss.Mux)
+	defer hs.Close()
+
+	ts := tskagent.NewServer(tskagent.Config{
+		Client: setec.Client{Server: hs.URL, DoHTTP: hs.Client().Do},
+		Prefix: "test/ssh-agent",
+		Logf:   t.Logf,
+	})
+	if err := ts.Update(context.Background()); err != nil {
+		t.Fatalf("Initial update failed: %v", err)
+	}
+
+	pubKey, _, _, rest, err := ssh.ParseAuthorizedKey(rsaTestPubKey)
+	if err != nil {
+		t.Fatalf("Parse authorized key: %v", err)
+	} else if len(rest) != 0 {
+		t.Error("Extra data after authorized key")
+	}
+
+	cconn, sconn := net.Pipe()
+	cli := taskgroup.Run(func() { ts.ServeOne(sconn) })
+	defer func() { cconn.Close(); cli.Wait() }()
+	ac := agent.NewClient(cconn)
+
+	const testInput = "wow much secure"
+	data := []byte(testInput)
+
+	for _, tc := range []struct {
+		name       string
+		flags      agent.SignatureFlags
+		wantFormat string
+	}{
+		{"RSA_SHA256", agent.SignatureFlagRsaSha256, ssh.KeyAlgoRSASHA256},
+		{"RSA_SHA512", agent.SignatureFlagRsaSha512, ssh.KeyAlgoRSASHA512},
+		{"NoFlags", 0, ssh.KeyAlgoRSA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sig, err := ac.SignWithFlags(pubKey, data, tc.flags)
+			if err != nil {
+				t.Fatalf("SignWithFlags(%d): unexpected error: %v", tc.flags, err)
+			}
+			if sig.Format != tc.wantFormat {
+				t.Errorf("SignWithFlags(%d): got format %q, want %q", tc.flags, sig.Format, tc.wantFormat)
+			}
+			if err := pubKey.Verify(data, sig); err != nil {
+				t.Errorf("Verify %s signature: %v", sig.Format, err)
+			}
+		})
+	}
+
+	t.Run("UnsupportedFlags", func(t *testing.T) {
+		if _, err := ac.SignWithFlags(pubKey, data, agent.SignatureFlags(1<<20)); err == nil {
+			t.Error("SignWithFlags(bogus): did not get expected error")
+		}
+	})
+
+	t.Run("MissingKey", func(t *testing.T) {
+		altSigner, err := ssh.NewSignerFromKey(ed25519.NewKeyFromSeed([]byte("00000000000000000000000000000000")))
+		if err != nil {
+			t.Fatalf("Convert key: %v", err)
+		}
+		if _, err := ac.SignWithFlags(altSigner.PublicKey(), data, agent.SignatureFlagRsaSha256); err == nil {
+			t.Error("SignWithFlags(missing key): did not get expected error")
+		}
+	})
+
+	t.Run("Extension", func(t *testing.T) {
+		if _, err := ac.Extension("query", nil); !errors.Is(err, agent.ErrExtensionUnsupported) {
+			t.Errorf("Extension(query): got %v, want ErrExtensionUnsupported", err)
+		}
 	})
 }
