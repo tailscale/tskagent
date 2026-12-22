@@ -110,6 +110,9 @@ func (s *Server) ServeOne(conn io.ReadWriter) error {
 	return agent.ServeAgent(s, conn)
 }
 
+// ErrLocked is returned by agent operations that require an unlocked agent.
+var ErrLocked = errors.New("agent: locked")
+
 // List implements part of the [agent.Agent] interface.
 func (s *Server) List() ([]*agent.Key, error) {
 	s.μ.Lock()
@@ -142,6 +145,9 @@ func (s *Server) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 func (s *Server) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
 	s.μ.Lock()
 	defer s.μ.Unlock()
+	if s.locked {
+		return nil, ErrLocked
+	}
 	sk, ok := s.keys[publicKeyID(key)]
 	if !ok {
 		return nil, errors.New("key not found")
@@ -181,9 +187,13 @@ func (s *Server) Add(key agent.AddedKey) error {
 //
 // This implementation only removes the key from the local list, it does not
 // affect what is stored on the secrets server.
+// It fails if the agent is locked.
 func (s *Server) Remove(key ssh.PublicKey) error {
 	s.μ.Lock()
 	defer s.μ.Unlock()
+	if s.locked {
+		return ErrLocked
+	}
 	id := publicKeyID(key)
 	if _, ok := s.keys[id]; !ok {
 		return errors.New("agent: key not found")
@@ -196,9 +206,13 @@ func (s *Server) Remove(key ssh.PublicKey) error {
 //
 // This implementation only removes keys from the local list, it does not
 // affect what is stored on the secrets server.
+// It fails if the agent is locked.
 func (s *Server) RemoveAll() error {
 	s.μ.Lock()
 	defer s.μ.Unlock()
+	if s.locked {
+		return ErrLocked
+	}
 	clear(s.keys)
 	return nil
 }
@@ -232,9 +246,13 @@ func (s *Server) Unlock(passphrase []byte) error {
 }
 
 // Signers implements part of the [agent.Agent] interface.
+// It fails if the agent is locked.
 func (s *Server) Signers() ([]ssh.Signer, error) {
 	s.μ.Lock()
 	defer s.μ.Unlock()
+	if s.locked {
+		return nil, ErrLocked
+	}
 	out := make([]ssh.Signer, 0, len(s.keys))
 	for _, key := range s.keys {
 		out = append(out, key.Signer)
@@ -245,7 +263,11 @@ func (s *Server) Signers() ([]ssh.Signer, error) {
 // Update attempts to update the list of keys from the secrets service.
 // It is safe to call Update concurrently with client access.
 // In case of error, the existing list of keys is not modified.
+// It fails if the agent is locked.
 func (s *Server) Update(ctx context.Context) error {
+	if s.isLocked() {
+		return ErrLocked
+	}
 	ss, err := s.setecClient.List(ctx)
 	if err != nil {
 		return err
@@ -275,8 +297,19 @@ func (s *Server) Update(ctx context.Context) error {
 
 	s.μ.Lock()
 	defer s.μ.Unlock()
+	if s.locked {
+		// The agent was locked while updating, discard the results.
+		return ErrLocked
+	}
 	s.keys = have
 	return nil
+}
+
+// isLocked reports whether the agent is currently locked.
+func (s *Server) isLocked() bool {
+	s.μ.Lock()
+	defer s.μ.Unlock()
+	return s.locked
 }
 
 // fillKnown returns a map of those secrets listed in found that are already

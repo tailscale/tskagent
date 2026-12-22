@@ -175,6 +175,93 @@ func TestAgent(t *testing.T) {
 	})
 }
 
+func TestLockedAgent(t *testing.T) {
+	const testSecret = "test/ssh-agent/key"
+
+	db := setectest.NewDB(t, nil)
+	db.MustPut(db.Superuser, testSecret, testPrivKey)
+	ss := setectest.NewServer(t, db, nil)
+	hs := httptest.NewServer(ss.Mux)
+	defer hs.Close()
+
+	ts := tskagent.NewServer(tskagent.Config{
+		Client: setec.Client{Server: hs.URL, DoHTTP: hs.Client().Do},
+		Prefix: "test/ssh-agent",
+		Logf:   t.Logf,
+	})
+	if err := ts.Update(t.Context()); err != nil {
+		t.Fatalf("Initial update failed: %v", err)
+	}
+
+	pubKey, _, _, rest, err := ssh.ParseAuthorizedKey(testPubKey)
+	if err != nil {
+		t.Fatalf("Parse authorized key: %v", err)
+	} else if len(rest) != 0 {
+		t.Error("Extra data after authorized key")
+	}
+
+	cconn, sconn := net.Pipe()
+	cli := taskgroup.Run(func() { ts.ServeOne(sconn) })
+	defer func() { cconn.Close(); cli.Wait() }()
+	ac := agent.NewClient(cconn)
+
+	const pp = "foo"
+	if err := ts.Lock([]byte(pp)); err != nil {
+		t.Fatalf("Lock: unexpected error: %v", err)
+	}
+
+	// While locked, signing and key mutation must fail.
+	// The wire client reports all failures as generic errors, so only the
+	// presence of an error is checked here.
+	const testInput = "boo likes forests"
+	data := []byte(testInput)
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"sign", func() error { _, err := ac.Sign(pubKey, data); return err }},
+		{"sign_with_flags", func() error {
+			_, err := ac.SignWithFlags(pubKey, data, agent.SignatureFlagRsaSha256)
+			return err
+		}},
+		{"remove", func() error { return ac.Remove(pubKey) }},
+		{"remove_all", func() error { return ac.RemoveAll() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.call(); err == nil {
+				t.Error("locked agent: did not get expected error")
+			}
+		})
+	}
+	if _, err := ts.Signers(); !errors.Is(err, tskagent.ErrLocked) {
+		t.Errorf("Signers while locked: got %v, want %v", err, tskagent.ErrLocked)
+	}
+	if keys, err := ac.List(); err != nil {
+		t.Errorf("List while locked: unexpected error: %v", err)
+	} else if len(keys) != 0 {
+		t.Errorf("List while locked: got %d keys, want 0", len(keys))
+	}
+	if err := ts.Update(t.Context()); !errors.Is(err, tskagent.ErrLocked) {
+		t.Errorf("Update while locked: got %v, want %v", err, tskagent.ErrLocked)
+	}
+
+	// Keys must still be usable once the agent is unlocked.
+	if err := ts.Unlock([]byte(pp)); err != nil {
+		t.Fatalf("Unlock: unexpected error: %v", err)
+	}
+	if err := ts.Update(t.Context()); err != nil {
+		t.Errorf("Update after unlock: unexpected error: %v", err)
+	}
+	if _, err := ac.Sign(pubKey, data); err != nil {
+		t.Errorf("Sign after unlock: unexpected error: %v", err)
+	}
+	if sigs, err := ac.Signers(); err != nil {
+		t.Errorf("Signers after unlock: unexpected error: %v", err)
+	} else if len(sigs) != 1 {
+		t.Errorf("Signers after unlock: got %d, want 1", len(sigs))
+	}
+}
+
 //go:embed testdata/rsa_test.key
 var rsaTestPrivKey string
 
